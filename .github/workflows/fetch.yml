@@ -2,7 +2,14 @@ name: Fetch market data
 
 on:
   schedule:
-    # 06:05 and 06:25 KST, Monday–Saturday (21:05 / 21:25 UTC, Sunday–Friday)
+    # GitHub 예약 실행은 1~2시간씩 늦게 시작되는 일이 잦아서, 새벽에 미리 여러 번 시작해 두고
+    # 작업 안에서 미국 정규장 마감 5분 뒤(16:05 ET = 겨울 06:05 KST)까지 기다렸다가 받습니다.
+    # 03:47 · 04:17 · 04:47 · 05:17 KST, 월~토 (UTC 일~금 18:47 · 19:17 · 19:47 · 20:17)
+    - cron: "47 18 * * 0-5"
+    - cron: "17 19 * * 0-5"
+    - cron: "47 19 * * 0-5"
+    - cron: "17 20 * * 0-5"
+    # 기존 06:05 · 06:25 KST 예약은 백업으로 유지
     - cron: "5 21 * * 0-5"
     - cron: "25 21 * * 0-5"
   workflow_dispatch:
@@ -17,18 +24,44 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install requests
-      - run: mkdir -p data && python fetch.py
-      - name: Commit data
+      - name: Fetch (scheduled runs wait for the US close)
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           git config user.name "market-data-bot"
           git config user.email "market-data-bot@users.noreply.github.com"
-          git add data/latest.json
-          git diff --cached --quiet || git commit -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
-          git push
+          mkdir -p data
+          et_epoch() { TZ=America/New_York date -d "$(TZ=America/New_York date +%F) $1" +%s; }
+          save() {
+            git add data/latest.json
+            git diff --cached --quiet && return 0
+            git commit -q -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
+            for i in 1 2 3; do git push -q origin HEAD:main && return 0; git pull -q --rebase origin main; done
+            return 1
+          }
+          if [ "$EVENT" != "schedule" ]; then python fetch.py; save; exit 0; fi
+
+          dow=$(TZ=America/New_York date +%u)   # 1=Mon ... 7=Sun (US date)
+          t1=$(et_epoch 16:05); t2=$(et_epoch 16:20)
+          now=$(date +%s)
+          if [ "$dow" -le 5 ] && [ "$now" -lt "$t1" ]; then
+            echo "Waiting $(( (t1-now)/60 )) min until 16:05 ET"
+            sleep $((t1-now))
+            git pull -q --rebase origin main
+          fi
+          last=$(python -c "import json,datetime as d;print(int(d.datetime.fromisoformat(json.load(open('data/latest.json'))['fetched_at_utc']).timestamp()))" 2>/dev/null || echo 0)
+          if [ "$dow" -le 5 ] && [ "$last" -ge "$t2" ]; then echo "Already fresh — skip"; exit 0; fi
+
+          python fetch.py; save
+          now=$(date +%s)
+          if [ "$dow" -le 5 ] && [ "$now" -lt "$t2" ]; then
+            sleep $((t2-now))
+            python fetch.py; save
+          fi
